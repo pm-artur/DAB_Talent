@@ -261,7 +261,7 @@ STAGES=dict(form="Заполняет анкету", review="Новая анке�
  accepted="Предложена работа",rejected="Отказ")
 SETTINGS=dict(open=True,closed=[],groups=["Аналитика","Практика","Инициатива"],questions=QUESTIONS,reject=REJECT,
  intro=INTRO,notice="",ai_hint="Отдельно отметь, как проверены аудитория, бюджет и стоимость визита, когда это относится к ответу.")
-def blank(): return dict(people={},tasks={},settings=json.loads(dump(SETTINGS)),offset=0,seq=0)
+def blank(): return dict(people={},tasks={},settings=json.loads(dump(SETTINGS)),pool={},handouts={},offset=0,seq=0)
 def datekey(t):return local(t).date().isoformat()
 def dayname(day,now):
     d=dt.date.fromisoformat(day)
@@ -405,8 +405,10 @@ class Engine:
         self.lockfile=None
         self.db=None
         if mode not in ("demo","live"):raise StorageError("Проверьте режим запуска.")
-        owner=str(owner_id or "")
-        if owner and not re.fullmatch("[1-9][0-9]{0,18}",owner):raise StorageError("Нужен числовой ID руководителя.")
+        ids=[x for x in re.split(r"[,\s]+",str(owner_id or "")) if x]
+        for x in ids:
+            if not re.fullmatch("[1-9][0-9]{0,18}",x):raise StorageError("Нужен числовой ID руководителя.")
+        owner=ids[0] if ids else ""
         if mode=="live" and not owner:raise StorageError("В рабочем режиме нужен ID руководителя.")
         try:
             if str(path)==":memory:":raise StorageError("Укажите постоянный файл базы.")
@@ -432,7 +434,7 @@ class Engine:
                     db.execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0,due INTEGER NOT NULL DEFAULT 0)")
                     db.execute("CREATE TABLE runtime(name TEXT PRIMARY KEY,value TEXT NOT NULL)")
                     db.execute("INSERT INTO state VALUES(1,?)",(dump(data),))
-                    for k,v in dict(bot=str(bot_id),owner=owner,mode=mode,prefix=secrets.token_hex(4)+".",offset="0").items():self.set_meta(k,v)
+                    for k,v in dict(bot=str(bot_id),owner=owner,owners=",".join(ids),mode=mode,prefix=secrets.token_hex(4)+".",offset="0").items():self.set_meta(k,v)
                     db.execute("PRAGMA user_version=1")
             meta=validate_database(db)
             if meta["bot"]!=str(bot_id) or meta["mode"]!=mode:
@@ -449,6 +451,13 @@ class Engine:
             self.owner=meta["owner"] or owner
             if owner and not meta["owner"]:
                 with transaction(db):self.set_meta("owner",owner)
+            src=ids if ids else [x for x in (meta.get("owners") or meta["owner"] or "").split(",") if x]
+            self.owners=[]
+            for x in src:
+                if x and x not in self.owners:self.owners.append(x)
+            if self.owner and self.owner not in self.owners:self.owners.insert(0,self.owner)
+            if self.owner and ",".join(self.owners)!=(meta.get("owners") or ""):
+                with transaction(db):self.set_meta("owners",",".join(self.owners))
         except BaseException:
             self.close()
             raise
@@ -485,12 +494,21 @@ class Engine:
                 keep={k:v for k,v in self.s["tasks"].items() if not k.startswith("crm_")}
                 keep.update(arg)
                 self.s["tasks"]=keep
+            elif kind=="syncpool":
+                self.s["pool"]=arg
+            elif kind=="handout":
+                hs=self.s.setdefault("handouts",{})
+                hs[arg["tok"]]=dict(title=arg["title"],text=arg["text"],created=self.now,by=str(arg.get("by","")))
+                if len(hs)>300:
+                    for k in sorted(hs,key=lambda k:hs[k].get("created",0))[:len(hs)-300]:del hs[k]
             content=dump(self.s)
             if content!=raw:self.db.execute("UPDATE state SET content=? WHERE id=1",(content,))
     def job(self,kind,uid,**kw):
         self.db.execute("INSERT INTO jobs(data) VALUES(?)",(dump(dict(kind=kind,uid=str(uid),**kw)),))
     def say(self,u,body,buttons=(),**kw):
         self.job("send",u,text=body[:3900],buttons=buttons,**kw)
+    def tell(self,body,buttons=(),**kw):
+        for o in self.owners:self.say(o,body,buttons,**kw)
     def move(self,p,stage):
         p.setdefault("reached",{})[stage]=self.now
         if stage=="interview":p["confirmed_at"]=self.now
@@ -506,7 +524,7 @@ class Engine:
             if t in times and datekey(t)==chosen:
                 p.update(slot=t,hold=t,call_note="")
                 self.move(p,"pending")
-                self.say(self.owner,call_info(p),panel=True,profile=u)
+                self.tell(call_info(p),panel=True,profile=u)
                 return self.call_status(u,p)
             notice="Это время недоступно. Выбери день ещё раз."
         if a.startswith("day:") and a[4:] in dates:
@@ -515,7 +533,7 @@ class Engine:
             return self.say(u,PICK_TIME+"\n\n📅 "+day_label(next(t for t in times if datekey(t)==day)),keys+[["← Другой день","days"]])
         if not dates:
             self.move(p,"reschedule")
-            self.say(self.owner,"Нужно предложить время",panel=True,profile=u)
+            self.tell("Нужно предложить время",panel=True,profile=u)
             return self.say(u,"Свободных мест на эти даты уже нет. Руководитель предложит другое время здесь.")
         title=INVITE if a=="first" else "Когда тебе будет удобно?"
         if notice:title+="\n\n"+notice
@@ -538,7 +556,7 @@ class Engine:
             stage="reschedule";old=0
         p.update(slot=old,hold=old,call_note=reason+" · "+fmt(p["slot"]))
         self.move(p,stage)
-        self.say(self.owner,reason,panel=True,profile=u)
+        self.tell(reason,panel=True,profile=u)
         self.call_status(u,p,"Время предложения истекло." if reason=="Предложение истекло" else OTHER)
     def expire(self):
         for u,p in self.people.items():
@@ -549,7 +567,7 @@ class Engine:
             if p["stage"]=="pending" and p["slot"]<=self.now:
                 p.update(slot=0,call_note="Время запроса истекло");self.move(p,"reschedule")
                 self.call_status(u,p,"Время не было подтверждено.")
-                self.say(self.owner,"Время запроса истекло",panel=True,profile=u)
+                self.tell("Время запроса истекло",panel=True,profile=u)
             t=confirmed_slot(p)
             if t:
                 for minutes in (60,15):
@@ -563,19 +581,22 @@ class Engine:
                             reminder=CONFIRMED.format(when=when(t))+"\n\n"+reminder
                         if p["stage"]=="offered":self.call_status(u,p,reminder)
                         else:self.say(u,reminder,[["Перенести собеседование","change:"+str(p["rev"])]])
-                        self.say(self.owner,"🔔 Звонок через "+("час" if minutes==60 else "15 минут")+" · "+clock(t)+" МСК",panel=True,profile=u)
+                        self.tell("🔔 Звонок через "+("час" if minutes==60 else "15 минут")+" · "+clock(t)+" МСК",panel=True,profile=u)
             if p["stage"] in ("work","select") and self.now>=p["end"]:
                 self.move(p,"expired")
                 self.say(u,EXPIRED.format(count=done_count(p)))
-                self.say(self.owner,p["name"]+" · срок вышел, работа не сдана.",panel=True,profile=u)
+                self.tell(p["name"]+" · срок вышел, работа не сдана.",panel=True,profile=u)
     def available(self):
         busy={k for p in self.people.values() if p["stage"]=="work" for k in p["picked"]}
         return {k:v for k,v in self.s["tasks"].items() if v["live"] and k not in busy}
     def receive(self,u,m):
         a=m.get("a","");text=m.get("text","").strip()
         if text=="/id":return self.say(u,u)
-        if u in (self.owner,self.hr):
-            return self.say(u,"Подбор маркетологов · "+("Руководитель" if u==self.owner else "HR"),panel=True,profile=u)
+        if u in self.owners or u==self.hr:
+            return self.say(u,"Подбор маркетологов · "+("HR" if u==self.hr else "Руководитель"),panel=True,profile=u)
+        if text.startswith("/start "):
+            h=(self.s.get("handouts") or {}).get(text[7:])
+            if h:return self.say(u,"📋 "+h["title"]+"\n\n"+h["text"],open=True)
         if u not in self.people:
             if text!="/start "+self.s.get("invite","-") or "invite" not in self.s:
                 return self.say(u,"Для входа используйте ссылку от HR.")
@@ -640,13 +661,13 @@ class Engine:
             if a=="yes:"+str(p["rev"]):
                 p.update(reminded=[],prior_slot=0,call_note="Кандидат принял ваше предложение")
                 self.move(p,"interview")
-                self.say(self.owner,call_info(p),panel=True,profile=u)
+                self.tell(call_info(p),panel=True,profile=u)
             elif a=="no:"+str(p["rev"]):return self.decline_offer(u,p,"Кандидату не подходит")
             return self.call_status(u,p)
         if stage in ("pending","interview","reschedule"):
             if a=="change:"+str(p["rev"]) and p["slot"]>self.now:
                 p.update(slot=0,call_note="Кандидат меняет время");self.move(p,"invited")
-                self.say(self.owner,"Кандидат меняет время",panel=True,profile=u)
+                self.tell("Кандидат меняет время",panel=True,profile=u)
                 return self.choose_day(u,p)
             return self.call_status(u,p)
         if stage in ("select","work"):return self.testday(u,p,m,a,text)
@@ -657,7 +678,7 @@ class Engine:
         p["completed_at"]=self.now
         self.move(p,"review")
         self.say(u,RECEIVED)
-        self.say(self.owner,"Новая анкета · "+p["name"],panel=True,profile=u)
+        self.tell("Новая анкета · "+p["name"],panel=True,profile=u)
         self.queue_review(u,p,"form")
     def queue_review(self,u,p,part):
         if self.ai and ai_for(p):
@@ -707,7 +728,7 @@ class Engine:
                 p["progress_rev"]=p.get("progress_rev",0)+1
             if a=="begin" and len(selected)==3:
                 p["start"]=self.now;self.move(p,"work")
-                self.say(self.owner,"Задачи выбраны",panel=True,profile=u)
+                self.tell("Задачи выбраны",panel=True,profile=u)
             else:
                 chosen="\n".join(ICONS[i]+" "+selected[i]["title"] for i in sorted(selected))
                 if len(selected)==3 and a!="edit" and a!="menu":
@@ -732,7 +753,7 @@ class Engine:
             return self.say(u,SEND_CHECK,[["Отправить на проверку","done"],["← К задачам","menu"]])
         if ready and a=="done":
             p["sent"]=self.now;self.move(p,"submitted")
-            self.say(self.owner,p["name"]+" · работа получена",panel=True,profile=u)
+            self.tell(p["name"]+" · работа получена",panel=True,profile=u)
             self.queue_review(u,p,"work")
             return self.say(u,SUBMITTED)
         btns=[[("✓ " if k in r else str(t["group"]+1)+". ")+t["title"],"ans:"+k] for k,t in sorted(picked.items(),key=lambda kv:kv[1]["group"])]
@@ -845,12 +866,17 @@ class Pair:
         self.e=engine
         self.bot_name=bot_name
         self.owner=engine.owner or None
+        self.owners=list(engine.owners)
+        self.acting=self.owner
         self.owner_code=None if self.owner else "owner_"+secrets.token_urlsafe(16)
         self.prefix=engine.meta("prefix")
         self.candidate=next(iter(engine.read()["people"]),None)
     def bind(self,u):
         self.e.set_meta("owner",u)
+        self.e.set_meta("owners",u)
         self.e.owner=self.owner=u
+        self.e.owners=self.owners=[u]
+        self.acting=u
         self.owner_code=None
         self.menu()
     def link(self):
@@ -991,7 +1017,7 @@ class Pair:
         if entities is None:
             entities=[dict(type='bold',offset=0,length=len(txt.split('\n')[0].encode('utf-16-le'))//2)]
         with transaction(self.e.db):
-            self.e.job('tile',self.owner,text=txt,rows=rows,profile=who,entities=entities,watch=watch)
+            self.e.job('tile',self.acting or self.owner,text=txt,rows=rows,profile=who,entities=entities,watch=watch)
     def menu(self,view='main',page=0,focus=None):
         self.e.set_meta('list_origin','null')
         state=self.e.read()
@@ -1016,6 +1042,17 @@ class Pair:
         if view=='catalog':
             groups=state['settings']['groups']
             return self.tile('Каталог задач\n\nВыбери направление, чтобы посмотреть задачи или изменить их доступность.',[[(ICONS[i]+' '+g,'!pool'+str(i))] for i,g in enumerate(groups)]+[[('← К стартовым задачам','!tasks')]])
+        if view=='crm':
+            items=list((state.get('pool') or {}).items())
+            page=min(page,max(0,(len(items)-1)//8))
+            rows=[[(t['title'][:60],'!crmitem:'+k)] for k,t in items[page*8:page*8+8]]
+            nav=[]
+            if page:nav.append(('← Назад','!crm:'+str(page-1)))
+            if len(items)>page*8+8:nav.append(('Далее →','!crm:'+str(page+1)))
+            if nav:rows.append(nav)
+            rows.append(back)
+            desc='Все открытые задачи из CRM. Выбери задачу, чтобы получить ссылку для кандидата. Телефоны и почта в тексте убираются.' if items else 'Пока нет открытых задач в CRM.'
+            return self.tile('Задачи из CRM · '+str(len(items))+'\n\n'+desc,rows)
         starts=sorted((p for p in people if p['stage']=='accepted'),
                       key=lambda p:(p.get('start_date',''),-p['reached']['accepted']))
         if view=='starts' and focus:
@@ -1077,7 +1114,7 @@ class Pair:
                 t,name=upcoming[0]
                 lines.append('Ближайшее в '+clock(t)+' МСК · '+name[:32])
         elif not count and people:lines.append('На сегодня звонков нет.')
-        buttons.extend([[('Все кандидаты','!all'),('Звонки','!calls')],[('Стартовые задачи','!tasks'),('Статистика','!stats')],[('Ссылка для кандидатов','!link')]])
+        buttons.extend([[('Все кандидаты','!all'),('Звонки','!calls')],[('Стартовые задачи','!tasks'),('Статистика','!stats')],[('Задачи из CRM','!crm')],[('Ссылка для кандидатов','!link')]])
         if starts:buttons.insert(-1,[('Выход на работу  ·  '+str(len(starts)),'!starts')])
         text='\n'.join(lines).rstrip()
         entities=[]
@@ -1101,6 +1138,18 @@ class Pair:
             self.e.run('admin',dict(op='toggle',value=k));t=self.e.read()['tasks'][k]
         toggle=('Скрыть из выбора','!hide:'+k) if t['live'] else ('Вернуть в список','!restore:'+k)
         return self.tile(task_body(k,t)+'\n\n'+label(k,t)+' · Изменения не затронут уже начатую работу.',[[toggle],[('← К списку','!pool'+str(t['group']))]])
+    def crm_task(self,a):
+        op,k=a.split(':',1)
+        t=(self.e.read().get('pool') or {}).get(k)
+        if not t:return self.menu('crm')
+        preview='📋 '+t['title']+'\n\n'+t['text']
+        if op=='crmitem':
+            return self.tile(preview+'\n\nЭто увидит кандидат по ссылке (телефоны и почта убраны).',[[('Получить ссылку для кандидата','!handout:'+k)],[('← К задачам из CRM','!crm')]])
+        tok=secrets.token_urlsafe(9)
+        self.e.run('handout',dict(tok=tok,title=t['title'],text=t['text'],by=self.acting or ''))
+        url='https://t.me/'+self.bot_name+'?start='+tok
+        with transaction(self.e.db):self.e.set_meta('handout_link',url)
+        self.tile('Ссылка для кандидата готова\n\nОтправь её кандидату. Он откроет бота и сразу увидит задачу.\n\n'+url+'\n\nЧто увидит кандидат:\n\n'+preview,[[('Скопировать ссылку','!copyhandout')],[('← К задачам из CRM','!crm')],[('← Главное меню','!main')]])
     def card(self,p,mode='home',page=0,note=''):
         t,r,e=self.render(p,mode,page,note)
         if mode=='home' and p['stage'] not in CHECK_STAGE:r.append([('← Главное меню','!main')])
@@ -1138,11 +1187,13 @@ class Pair:
         return self.tile(header+'\n\n'+interval+'\nДату видит только руководитель.',rows,p['uid'])
     def manager(self,a,text):
         if text=='/id':
-            return self.tile('Telegram ID руководителя\n\n'+self.owner,[[('← Главное меню','!main')]])
+            return self.tile('Telegram ID руководителя\n\n'+'\n'.join(self.owners),[[('← Главное меню','!main')]])
         if text=='/reset' or a in ('reset','clear'):
             return self.tile('Данные сохранены\n\nСброс базы из чата отключён. Чтобы пройти анкету заново, используй другой аккаунт кандидата.',[[('← Главное меню','!main')]])
         if not a or a=='main':return self.menu()
         if a in ('link','tasks','stats','catalog'):return self.menu(a)
+        if a=='crm' or re.fullmatch(r'crm:\d+',a):return self.menu('crm',int(a[4:]) if ':' in a else 0)
+        if re.fullmatch(r'(?:crmitem|handout):[\w-]+',a):return self.crm_task(a)
         if a=='new':
             waiting=[p for p in self.e.read()['people'].values() if p['stage']=='review']
             if len(waiting)==1:return self.show(waiting[0])
@@ -1180,7 +1231,7 @@ class Pair:
                 caption='Ответ '+str(int(op[4:])+1)
             else:return self.show(p)
             if doc and doc!=FAKE:
-                with transaction(self.e.db):self.e.job('doc',self.owner,file=doc,caption=caption+' · '+p['name'])
+                with transaction(self.e.db):self.e.job('doc',self.acting or self.owner,file=doc,caption=caption+' · '+p['name'])
             return
         checking=p['stage'] in CHECK_STAGE
         decision='decide:'+rev
@@ -1259,15 +1310,18 @@ class Pair:
             if username.lower()!=ADMIN_NAME or text!='/start '+self.owner_code:return
             self.bind(u)
             return 'command'
-        if u==self.owner:
+        if u in self.owners:
+            self.acting=u
             self.manager(a,text)
             return 'command' if text in ('/menu','/start','/reset','/id') else None
         # Manager profile buttons must never be routed to a candidate's form.
         if cb and re.match(r'p[0-9]+[|]',a):return
-        people=self.e.read()['people']
+        state=self.e.read()
+        people=state['people']
         prev=people.get(u)
-        if not prev and (text!='/start '+self.e.read()['invite'] or username.lower()==ADMIN_NAME):return
-        if prev and text.startswith('/start '):text='/start'
+        handout=text.startswith('/start ') and text[7:] in (state.get('handouts') or {})
+        if not prev and not handout and (text!='/start '+state['invite'] or username.lower()==ADMIN_NAME):return
+        if prev and text.startswith('/start ') and not handout:text='/start'
         doc=msg.get('document',{})
         data=dict(uid=u,username=username,a=a,text=text,filename=doc.get('file_name',''),doc=doc.get('file_id'),bytes=doc.get('file_size',0))
         self.e.run('in',data)
@@ -1292,6 +1346,9 @@ class Pair:
                 if act=='!copy':
                     buttons.append(dict(text=label,style='primary',copy_text=dict(text=self.link())))
                     continue
+                if act=='!copyhandout':
+                    buttons.append(dict(text=label,style='primary',copy_text=dict(text=self.e.meta('handout_link',''))))
+                    continue
                 payload=act[1:] if act.startswith('!') else ('p'+profile+'|' if profile else '')+act
                 btn={'text':label,'callback_data':self.prefix+payload}
                 code=act.lstrip('!').split(':',1)[0]
@@ -1307,15 +1364,15 @@ class Pair:
         people=self.e.read()['people'];out=[]
         for idx,data in self.e.db.execute('SELECT id,data FROM jobs WHERE tries<5 AND due<=? ORDER BY id',(int(time.time()),)):
             j=json.loads(data);u=j['uid']
-            if u!=self.owner and u not in people:raise ValueError('Некорректный адресат')
+            if u not in self.owners and u not in people and not j.get('open'):raise ValueError('Некорректный адресат')
             if j['kind'] in ('follow','report'):continue
             if j['kind']=='doc':
-                if u!=self.owner:raise ValueError('Некорректный адресат файла')
+                if u not in self.owners:raise ValueError('Некорректный адресат файла')
                 out.append((idx,'sendDocument',dict(chat_id=int(u),document=j['file'],caption=j['caption'])))
                 continue
             body=dict(chat_id=int(u),link_preview_options={'is_disabled':True})
             profile=j.get('profile','')
-            if u==self.owner:
+            if u in self.owners:
                 if j['kind']=='tile':
                     text,rows,entities=j['text'],j['rows'],j['entities']
                 elif profile in people:

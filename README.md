@@ -1,6 +1,6 @@
 # DAB Talent 1.8.1
 
-Telegram-бот для найма маркетологов. Анкеты, этапы, результаты, статистика и записи на звонки сохраняются в SQLite. Бот получает обновления Telegram через long polling. Для Linux нужен один процесс Python и постоянный локальный диск. Входящие порты не требуются. Серверная версия поддерживает OpenAI API. Вход через ChatGPT в приложении для Mac остаётся отдельным вариантом для локальных проверок. Адаптер ДАБ и подключение тайм-трекера в эту поставку не входят.
+Telegram-бот для найма маркетологов. Анкеты, этапы, результаты, статистика и записи на звонки сохраняются в SQLite. Бот получает обновления Telegram через long polling. Для Linux нужен один процесс Python и постоянный локальный диск. Входящие порты не требуются. Задачи можно забирать из ДАБ CRM (crm_tasks.py, настройки в deploy/bot.env.example). Серверная версия поддерживает OpenAI API (по умолчанию выключен). Вход через ChatGPT в приложении для Mac остаётся отдельным вариантом для локальных проверок. Подключение тайм-трекера в эту поставку не входит.
 
 ## Обновление работающего сервера и подключение ИИ
 
@@ -23,7 +23,7 @@ Telegram-бот для найма маркетологов. Анкеты, эта
 
 6. После проверки остановите старую службу, сделайте финальный снимок базы, установите согласованный код и запустите одну службу. Если уже используете systemd и указанные ниже пути, выполните из каталога подготовленного релиза после остановки и резервного копирования
 
-        install -m 644 server.py workflow.py review.py server_ai.py /opt/dab-talent/
+        install -m 644 server.py workflow.py crm_tasks.py review.py server_ai.py /opt/dab-talent/
         systemctl start dab-talent.service
         journalctl -u dab-talent.service -n 30
 
@@ -83,7 +83,7 @@ Telegram-бот для найма маркетологов. Анкеты, эта
 
     useradd --system --user-group --home-dir /var/lib/dab-talent --shell /usr/sbin/nologin dabtalent
     install -d -m 755 /opt/dab-talent
-    install -m 644 server.py workflow.py review.py server_ai.py /opt/dab-talent/
+    install -m 644 server.py workflow.py crm_tasks.py review.py server_ai.py /opt/dab-talent/
     install -d -m 750 -o root -g dabtalent /etc/dab-talent
     install -d -m 700 -o dabtalent -g dabtalent /var/lib/dab-talent
     install -m 644 deploy/dab-talent.service /etc/systemd/system/

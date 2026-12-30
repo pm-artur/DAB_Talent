@@ -66,6 +66,21 @@ class Demo(unittest.TestCase):
     self.send(u,doc={'file_name':'resume.pdf','file_id':'resume-'+str(u)})
     for j in range(4):self.send(u,'Ответ №%d.%d'%(u,j))
     self.assertEqual(self.views[1]['text'].count('Ответ №%d.'%u),4)
+ def test_two_owners(self):
+    self.s.close()
+    self.s=d['Session'](KEY,path=self.path,owner_id='1,2')
+    self.p=self.s.p;self.s.call=self.request
+    self.batch=[];self.views={};self.logs=[]
+    self.assertEqual(self.p.e.owners,['1','2'])
+    self.link='/start '+self.p.e.read()['invite']
+    for u in (1,2):
+        self.send(u,'/menu')
+        self.assertEqual([b['text'] for b in self.buttons(u)],['Все кандидаты','Звонки','Стартовые задачи','Статистика','Задачи из CRM','Ссылка для кандидатов'])
+    self.register(5)
+    self.assertIn(2,self.views)
+    self.assertIn('Кандидат 5',self.views[2]['text'])
+    self.send(2,'/id')
+    self.assertIn('1',self.views[2]['text']);self.assertIn('2',self.views[2]['text'])
  def test_flow(self):
     self.register(2)
     self.choose(1,'p2|invite:')
@@ -122,7 +137,7 @@ class Demo(unittest.TestCase):
     self.send(5,'/start somethingelse')
     self.assertNotIn(5,self.views)
     self.choose(1,'main')
-    self.assertEqual([b['text'] for b in self.buttons(1)],['Все кандидаты','Звонки','Стартовые задачи','Статистика','Ссылка для кандидатов'])
+    self.assertEqual([b['text'] for b in self.buttons(1)],['Все кандидаты','Звонки','Стартовые задачи','Статистика','Задачи из CRM','Ссылка для кандидатов'])
  def test_invalid(self):
     self.send(2,self.link);self.choose(2,'agree')
     bad=self.send(2,'a'*101)
@@ -802,6 +817,40 @@ os._exit(17)"""
     self.assertIn('Продолжаем работать вместе',self.views[2]['text'])
     self.assertIn('оплаты отработанного времени',d['REJECT'][2])
     self.assertNotIn('тест',d['REJECT'][2].lower())
+ def test_crm_catalog_and_handout(self):
+    import re as _re
+    pool={'crm_t1':{'id':'crm_t1','title':'Разбор лидов','text':'Разбор лидов\n\nПосмотри заявки и предложи, где теряются обращения. Контакт: [скрыто]'}}
+    self.p.e.run('syncpool',pool)
+    self.send(1,'/menu')
+    self.assertIn('Задачи из CRM',[b['text'] for b in self.buttons(1)])
+    self.choose(1,'crm')
+    self.assertIn('Задачи из CRM · 1',self.views[1]['text'])
+    self.assertIn('Разбор лидов',[b['text'] for b in self.buttons(1)])
+    self.choose(1,'crmitem:')
+    self.assertIn('Получить ссылку для кандидата',[b['text'] for b in self.buttons(1)])
+    self.choose(1,'handout:')
+    m=_re.search(r'start=([A-Za-z0-9_-]+)',self.views[1]['text'])
+    self.assertTrue(m)
+    tok=m[1]
+    self.assertIn('Что увидит кандидат',self.views[1]['text'])
+    self.assertEqual(self.buttons(1)[0]['copy_text']['text'],'https://t.me/'+d['BOT']+'?start='+tok)
+    self.send(5,'/start '+tok)
+    self.assertIn('Разбор лидов',self.views[5]['text'])
+    self.assertIn('где теряются обращения',self.views[5]['text'])
+    self.assertNotIn('5',self.p.e.read()['people'])
+ def test_handout_survives_restart(self):
+    pool={'crm_x':{'id':'crm_x','title':'Задача X','text':'Задача X\n\nСделай обзор рынка.'}}
+    self.p.e.run('syncpool',pool)
+    self.send(1,'/menu');self.choose(1,'crm');self.choose(1,'crmitem:');self.choose(1,'handout:')
+    import re as _re
+    tok=_re.search(r'start=([A-Za-z0-9_-]+)',self.views[1]['text'])[1]
+    self.reboot()
+    self.send(7,'/start '+tok)
+    self.assertIn('Сделай обзор рынка',self.views[7]['text'])
+ def test_handout_bad_link(self):
+    self.send(6,'/start nope')
+    self.assertNotIn(6,self.views)
+    self.assertNotIn('6',self.p.e.read()['people'])
  def fake_ai(self,replies):
     import review
     from types import SimpleNamespace

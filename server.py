@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 
+import crm_tasks
 from workflow import BOT, VERSION, DatabaseLock, StorageError, Session, validate_database
 
 
@@ -83,9 +84,10 @@ def catalog(path):
 
 
 def config(db):
-    owner=os.getenv("DAB_OWNER_ID","").strip()
-    if not re.fullmatch("[1-9][0-9]{0,18}",owner):
-        raise StorageError("Укажите числовой DAB_OWNER_ID.")
+    owners=[x for x in re.split(r"[,\s]+",os.getenv("DAB_OWNER_ID","").strip()) if x]
+    if not owners or not all(re.fullmatch("[1-9][0-9]{0,18}",x) for x in owners):
+        raise StorageError("Укажите числовой DAB_OWNER_ID (можно несколько через запятую).")
+    owner=",".join(owners)
     mode=os.getenv("DAB_MODE","demo")
     if mode not in ("demo","live"):
         raise StorageError("Укажите DAB_MODE=demo или live.")
@@ -121,6 +123,10 @@ def run(path):
     if not token:
         raise StorageError("Задайте DAB_TOKEN_FILE или DAB_BOT_TOKEN.")
     try:
+        crm=crm_tasks.from_env(report)
+    except (OSError, ValueError, KeyError) as exc:
+        raise StorageError("Проверьте файл DAB_CRM_FILE.") from None
+    try:
         assistant = configured_ai()
     except (StorageError, ImportError) as exc:
         report("ИИ отключён. " + (str(exc) if isinstance(exc, StorageError) else "Проверьте установку серверных модулей."))
@@ -136,6 +142,8 @@ def run(path):
     try:
         previous=None
         while not exiting:
+            if crm:
+                crm.sync(worker.p.e)
             status=worker.tick()
             kind,_,message=status.partition("|")
             if kind=="error":

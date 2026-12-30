@@ -20,6 +20,8 @@ NoNewPrivileges=true
 ProtectHome=true
 ProtectSystem=strict
 PrivateTmp=true
+MemoryMax=300M
+CPUWeight=20
 
 [Install]
 WantedBy=multi-user.target
